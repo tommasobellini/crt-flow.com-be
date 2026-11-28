@@ -13,9 +13,9 @@ import yfinance as yf
 from dotenv import load_dotenv
 from supabase import create_client
 
-from market_data import download_ic_cisd_universe, fetch_ic_cisd_frames
-from strategy.ic_cisd import detect_latest_pattern, resolve_htf_bias
-from strategy.config import MIN_BARS_15M, MIN_BARS_5M, TARGET_WATCHLIST
+from market_data import fetch_cisd_frames
+from strategy.cisd_confluence import STRATEGY, detect_signals
+from strategy.config import TARGET_WATCHLIST
 from signal_adapter import signal_to_crt_row
 
 # --- LOGGING ---
@@ -28,7 +28,7 @@ class SupabaseLoggingHandler(logging.Handler):
     def __init__(self, supabase_client):
         super().__init__()
         self.supabase = supabase_client
-        self.source = "scanner_ic_cisd_engine"
+        self.source = "scanner_cisd_4h_1w"
 
     def emit(self, record):
         try:
@@ -43,7 +43,8 @@ class SupabaseLoggingHandler(logging.Handler):
 
 
 def setup_logging():
-    file_handler = logging.FileHandler("scanner_new.log", encoding="utf-8")
+    os.makedirs(".local-backups", exist_ok=True)
+    file_handler = logging.FileHandler(".local-backups/cisd-scanner.log", encoding="utf-8")
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
 
@@ -183,6 +184,7 @@ def _signal_already_exists(row: dict) -> bool:
                 .eq("symbol", symbol)
                 .eq("timeframe", timeframe)
                 .eq("type", sig_type)
+                .eq("pattern_levels->>strategy", STRATEGY)
                 .eq("pattern_at", pattern_at)
                 .limit(1)
                 .execute()
@@ -202,6 +204,7 @@ def _signal_already_exists(row: dict) -> bool:
         .eq("symbol", symbol)
         .eq("timeframe", timeframe)
         .eq("type", sig_type)
+        .eq("pattern_levels->>strategy", STRATEGY)
         .eq("is_active", True)
         .execute()
     )
@@ -216,7 +219,7 @@ def _signal_already_exists(row: dict) -> bool:
 
 def _strip_missing_optional_columns(row: dict, err: str) -> dict | None:
     """Remove optional columns referenced in a missing-column error."""
-    optional = ("market_cap", "pattern_levels", "pattern_at")
+    optional = ("market_cap",)
     stripped = dict(row)
     changed = False
     err_lower = err.lower()
@@ -376,46 +379,12 @@ def get_market_cap(ticker: str) -> int | None:
 def scan_ticker(
     ticker: str,
     persist: bool,
-    frames: tuple[
-        pd.DataFrame | None,
-        pd.DataFrame | None,
-        pd.DataFrame | None,
-        pd.DataFrame | None,
-    ]
-    | None = None,
     fetch_mcap: bool = False,
 ) -> tuple[list[dict], str, int]:
-    if frames is not None:
-        df_daily, df_4h, df_15m, df_5m = frames
-    else:
-        df_daily, df_4h, df_15m, df_5m = fetch_ic_cisd_frames(ticker)
-
-    if df_daily is None:
-        return [], "no_data", 0
-
-    htf_ctx = resolve_htf_bias(df_daily, df_4h)
-    if htf_ctx is None:
-        return [], "no_pattern", 0
-
-    tf_frames: list[tuple[str, object, int]] = [
-        ("15M", df_15m, MIN_BARS_15M),
-        ("5M", df_5m, MIN_BARS_5M),
-    ]
-
-    signals: list[dict] = []
-    for tf_label, df, min_bars in tf_frames:
-        if df is None or len(df) < min_bars:
-            continue
-        pattern = detect_latest_pattern(
-            df,
-            tf_label,  # type: ignore[arg-type]
-            htf_ctx=htf_ctx,
-            df_daily=df_daily,
-        )
-        if pattern is not None:
-            pattern["ticker"] = ticker
-            signals.append(pattern)
-
+    source = fetch_cisd_frames(ticker)
+    signals = detect_signals(source)
+    for signal in signals:
+        signal["ticker"] = ticker
     if not signals:
         return [], "no_pattern", 0
 
@@ -443,9 +412,7 @@ def scan_ticker(
 
 def main():
     setup_logging()
-    setup_supabase()
-
-    parser = argparse.ArgumentParser(description="CRT Flow IC-CISD Scanner")
+    parser = argparse.ArgumentParser(description="CRT Flow CISD 4H + 1W Scanner")
     parser.add_argument(
         "--index",
         type=str,
@@ -477,6 +444,10 @@ def main():
     )
     args = parser.parse_args()
     persist = not args.dry_run
+    if persist:
+        setup_supabase()
+        if supabase is None:
+            raise RuntimeError("Supabase unavailable: scanner cannot persist")
 
     if sys.platform.startswith("win"):
         try:
@@ -485,7 +456,7 @@ def main():
             pass
 
     mode = "DRY-RUN" if args.dry_run else "PERSIST"
-    logger.info(f"🚀 IC-CISD Scanner ({mode})")
+    logger.info(f"🚀 CISD 4H + 1W Scanner ({mode})")
 
     if args.symbol:
         tickers = [args.symbol.upper()]
@@ -537,17 +508,13 @@ def main():
         return
 
     signals_found = 0
+    errors = 0
     funnel_counts: dict[str, int] = {
         "no_data": 0,
         "no_pattern": 0,
         "signal": 0,
     }
-    use_batch = args.symbol is None
     fetch_mcap = persist and args.index != "watchlist" and not args.symbol
-    universe: dict[str, tuple] = {}
-    if use_batch:
-        logger.info(f"📥 Yahoo batch download ({len(tickers)} ticker × 4 intervals)...")
-        universe = download_ic_cisd_universe(tickers)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = {
@@ -555,7 +522,6 @@ def main():
                 scan_ticker,
                 t,
                 persist,
-                universe.get(t.upper()) if use_batch else None,
                 fetch_mcap,
             ): t
             for t in tickers
@@ -568,6 +534,7 @@ def main():
                 if signals:
                     signals_found += count
             except Exception as e:
+                errors += 1
                 logger.error(f"Errore {ticker}: {e}")
 
     logger.info(
@@ -578,6 +545,8 @@ def main():
         f"total_rows={signals_found}"
     )
     logger.info(f"✅ Completato. Segnali trovati: {signals_found}")
+    if errors:
+        raise RuntimeError(f"Incomplete scan: {errors} ticker errors")
 
 
 if __name__ == "__main__":

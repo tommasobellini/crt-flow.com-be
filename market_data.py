@@ -214,12 +214,12 @@ def _ny_dates(index: pd.Index) -> pd.DatetimeIndex:
 
 
 def _history_with_retry(
-    stock: yf.Ticker, *, period: str, interval: str
+    stock: yf.Ticker, *, period: str, interval: str, auto_adjust: bool = True
 ) -> pd.DataFrame | None:
     last: pd.DataFrame | None = None
     for attempt in range(_YF_RETRIES):
         try:
-            last = stock.history(period=period, interval=interval, auto_adjust=True)
+            last = stock.history(period=period, interval=interval, auto_adjust=auto_adjust)
             if last is not None and not last.empty:
                 return last
         except Exception:
@@ -227,6 +227,22 @@ def _history_with_retry(
         if attempt < _YF_RETRIES - 1:
             time.sleep(_YF_BACKOFF_SEC * (attempt + 1))
     return last
+
+
+def fetch_cisd_frames(ticker: str, now: pd.Timestamp | None = None) -> dict[str, pd.DataFrame]:
+    """Closed, regular-session OHLC; split adjusted without dividend adjustment."""
+    stock = yf.Ticker(ticker)
+    daily = clean_df(_history_with_retry(stock, period="10y", interval="1d", auto_adjust=False))
+    hourly = clean_df(_history_with_retry(stock, period="730d", interval="1h", auto_adjust=False))
+    if daily is None or hourly is None or daily.empty or hourly.empty:
+        raise ValueError(f"Incomplete market data for {ticker}")
+    daily = drop_unclosed(daily.dropna(subset=["Open", "High", "Low", "Close"]), "1d", now=now)
+    hourly = drop_unclosed(regular_session_only(hourly.dropna(subset=["Open", "High", "Low", "Close"])), "1h", now=now)
+    return {
+        "4H": resample_to_4h(hourly, now=now),
+        "1W": resample_to_weekly(daily, now=now),
+        "1M": resample_to_monthly(daily, now=now),
+    }
 
 
 def _extract_ticker_ohlc(raw: pd.DataFrame, ticker: str) -> pd.DataFrame | None:

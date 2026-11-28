@@ -1,0 +1,64 @@
+"""Conservative, observed-forward limit fills for the CISD radar (paper only)."""
+from __future__ import annotations
+
+import pandas as pd
+from strategy.gap_fill import exit_on_bar
+
+
+def utc(value) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def resolve_execution(signal: dict, bars: pd.DataFrame, *, expires_at=None) -> dict | None:
+    levels = dict(signal["pattern_levels"])
+    observed = utc(levels["observed_at"])
+    eligible = observed.ceil("5min")
+    if levels.get("execution_checked_at"):
+        eligible = max(eligible, utc(levels["execution_checked_at"]) + pd.Timedelta(minutes=5))
+    index = pd.DatetimeIndex(bars.index)
+    index = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+    future = bars.loc[index >= eligible]
+    if future.empty:
+        return None
+    # Missing old execution history cannot be replaced with a fabricated fill.
+    if eligible < index[0]:
+        raise ValueError("Execution history does not cover first observation")
+    entry, stop, target = map(float, (signal["entry_price"], signal["stop_loss"], signal["take_profit"]))
+    long = signal["type"] == "bullish_ic_cisd"
+    filled = bool(levels.get("entry_filled_at"))
+    for ts, bar in future.iterrows():
+        at = utc(ts)
+        o, h, l = map(float, (bar["Open"], bar["High"], bar["Low"]))
+        levels["execution_checked_at"] = at.isoformat()
+        if not filled:
+            if expires_at is not None and at >= utc(expires_at):
+                return _closed("MISSED", "LIMIT_EXPIRED", at, levels)
+            if (o <= stop if long else o >= stop):
+                return _closed("CANCELLED", "PROTECTED_LEVEL_LOST_BEFORE_ENTRY", at, levels)
+            if (o >= target if long else o <= target):
+                return _closed("MISSED", "TARGET_BEFORE_ENTRY", at, levels)
+            touched = l <= entry if long else h >= entry
+            if not touched:
+                if (h >= target if long else l <= target):
+                    return _closed("MISSED", "TARGET_BEFORE_ENTRY", at, levels)
+                continue
+            filled = True
+            levels["entry_filled_at"] = at.isoformat()
+            levels["setup_status"] = "OPEN"
+            # A target on the fill bar could precede the retest. Never count it as a win.
+            if not (l <= stop if long else h >= stop):
+                continue
+        outcome = exit_on_bar(o, h, l, long=long, entry=entry, stop=stop, target=target)
+        if outcome:
+            result, realized_r, price, gap = outcome
+            levels.update(realized_r=realized_r, exit_price=price, exit_gap=gap,
+                          execution_model="5m_closed_bars_stop_first", costs_included=False)
+            return _closed("WIN" if result == "CLOSED_WIN" else "LOSS", "TP_HIT" if result == "CLOSED_WIN" else "SL_HIT", at + pd.Timedelta(minutes=5), levels)
+    return {"pattern_levels": levels, "status": "active" if filled else "pending"}
+
+
+def _closed(result, reason, at, levels):
+    return {"result": result, "exit_reason": reason, "closed_at": utc(at).isoformat(),
+            "is_active": False, "status": "closed" if result in ("WIN", "LOSS") else "missed",
+            "pattern_levels": levels}

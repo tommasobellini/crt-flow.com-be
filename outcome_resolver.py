@@ -18,7 +18,9 @@ import yfinance as yf
 from dotenv import load_dotenv
 from supabase import Client, create_client
 
-from market_data import clean_df
+from market_data import clean_df, drop_unclosed, regular_session_only, fetch_cisd_frames
+from strategy.cisd_confluence import STRATEGY, close_times, confirmed_state
+from cisd_execution import resolve_execution
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +91,7 @@ def fetch_bars(symbol: str, timeframe: str) -> pd.DataFrame | None:
     period = TF_PERIOD.get(interval, "60d")
     try:
         df = yf.Ticker(symbol).history(
-            period=period, interval=interval, auto_adjust=True
+            period=period, interval=interval, auto_adjust=False
         )
     except Exception as e:
         logger.warning(f"  {symbol}: yfinance error — {e}")
@@ -99,7 +101,7 @@ def fetch_bars(symbol: str, timeframe: str) -> pd.DataFrame | None:
         return None
     if getattr(df.index, "tz", None) is not None:
         df.index = df.index.tz_convert(None)
-    return df
+    return drop_unclosed(regular_session_only(df), interval)
 
 
 def resample_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
@@ -182,9 +184,11 @@ def load_open_signals(supabase: Client, limit: int = 500) -> list[dict[str, Any]
         supabase.table("crt_signals")
         .select(
             "id, symbol, timeframe, type, entry_price, price, stop_loss, "
-            "take_profit, created_at, pattern_at, result"
+            "take_profit, created_at, pattern_at, result, pattern_levels, status"
         )
-        .in_("type", list(IC_CISD_TYPES))
+        .in_("type", ["bullish_ic_cisd", "bearish_ic_cisd"])
+        .eq("timeframe", "4H")
+        .eq("pattern_levels->>strategy", STRATEGY)
         .eq("is_active", True)
         .order("created_at", desc=False)
         .limit(limit)
@@ -219,23 +223,39 @@ def resolve_all(supabase: Client, dry_run: bool = False) -> tuple[int, int]:
             tf = sig.get("timeframe") or "1H"
             cache_key = (symbol, tf.upper())
             if cache_key not in bar_cache:
-                bar_cache[cache_key] = bars_for_signal(symbol, tf)
+                bar_cache[cache_key] = fetch_bars(symbol, "5M")
             df = bar_cache[cache_key]
             if df is None or df.empty:
                 logger.warning(f"  #{sig['id']} {symbol} {tf}: no OHLC data")
                 continue
 
-            update = resolve_outcome(sig, df)
+            frames = fetch_cisd_frames(symbol)
+            h4 = frames["4H"]
+            pattern_at = pd.Timestamp(sig["pattern_at"])
+            pattern_at = pattern_at.tz_localize("UTC") if pattern_at.tzinfo is None else pattern_at.tz_convert("UTC")
+            starts = pd.DatetimeIndex(h4.index)
+            starts = starts.tz_localize("UTC") if starts.tz is None else starts.tz_convert("UTC")
+            after = h4.loc[starts > pattern_at]
+            expires = close_times(after, "4H")[2] if len(after) >= 3 else None
+            observed = pd.Timestamp(sig["pattern_levels"]["observed_at"])
+            direction = "BULLISH" if sig["type"] == "bullish_ic_cisd" else "BEARISH"
+            # Preserve fills before a later weekly reversal, cancel only pending limits.
+            for at in close_times(frames["1W"], "1W"):
+                if at < observed:
+                    continue
+                state = confirmed_state(frames["1W"], "1W", at)
+                if state is None or state.direction != direction:
+                    expires = min(expires, at) if expires is not None else at
+                    break
+            update = resolve_execution(sig, df, expires_at=expires)
             if not update:
                 continue
 
-            logger.info(
-                f"  ✓ #{sig['id']} {symbol} {tf} → {update['result']} "
-                f"({update['exit_reason']}) @ {update['closed_at']}"
-            )
+            logger.info(f"  #{sig['id']} {symbol} {tf}: {update.get('result', update.get('status'))}")
             if not dry_run:
                 supabase.table("crt_signals").update(update).eq("id", sig["id"]).execute()
-            closed += 1
+            if update.get("result"):
+                closed += 1
 
     return checked, closed
 

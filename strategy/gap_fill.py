@@ -1,4 +1,4 @@
-"""Devils exits: resolve the known opening price before unknown intrabar order.
+"""Trade exits: resolve the known opening price before unknown intrabar order.
 
 When the open is between SL and TP and both are touched, SL-first remains the
 conservative assumption. An exit already filled at the open cannot be reversed
