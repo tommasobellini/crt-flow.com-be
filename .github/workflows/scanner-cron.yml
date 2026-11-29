@@ -18,7 +18,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,11 +27,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Verify CISD and execution rules
-        run: python -m pytest tests/test_cisd_confluence.py tests/test_cisd_execution.py tests/test_market_data_session.py -q
+        run: python -m pytest tests/test_cisd_confluence.py tests/test_cisd_execution.py tests/test_market_data_session.py tests/test_us_index_universe.py tests/test_scanner_persist.py -q
       - name: Scan closed 4H bars and update separate paper outcomes
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          python scanner.py --workers 4
+          scan_status=0
+          python scanner.py --index us --workers 4 --report .local-backups/us-scan.json || scan_status=$?
           python outcome_resolver.py
+          exit "$scan_status"

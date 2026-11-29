@@ -9,14 +9,16 @@ import sys
 import concurrent.futures
 
 import pandas as pd
+import httpx
 import yfinance as yf
 from dotenv import load_dotenv
 from supabase import create_client
 
-from market_data import fetch_cisd_frames
+from market_data import MarketDataUnavailable, fetch_cisd_frames
 from strategy.cisd_confluence import STRATEGY, detect_signals
 from strategy.config import TARGET_WATCHLIST
 from signal_adapter import signal_to_crt_row
+from us_index_universe import load_index
 
 # --- LOGGING ---
 logger = logging.getLogger(__name__)
@@ -235,14 +237,26 @@ def _strip_missing_optional_columns(row: dict, err: str) -> dict | None:
     return stripped if changed else None
 
 
-def _persist_signal_row(row: dict) -> None:
+def _persist_signal_row(row: dict) -> bool:
+    for attempt in range(3):
+        try:
+            return _persist_signal_once(row)
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+            logger.warning(f"Database transport interrupted for {row.get('symbol')}; retry {attempt + 1}/2 with dedup")
+            time.sleep(0.5 * (2 ** attempt))
+    raise AssertionError("Unreachable persistence retry state")
+
+
+def _persist_signal_once(row: dict) -> bool:
     """Insert crt_signals row with dedup; retry without optional cols if missing."""
     assert supabase is not None
     if _signal_already_exists(row):
-        return
+        return False
     try:
         supabase.table("crt_signals").insert(row).execute()
-        return
+        return True
     except Exception as e:
         code = getattr(e, "code", None)
         err = str(e)
@@ -251,7 +265,7 @@ def _persist_signal_row(row: dict) -> None:
                 f"⏭️  Skip duplicate (unique index) {row.get('symbol')} "
                 f"{row.get('timeframe')} {row.get('type')}"
             )
-            return
+            return False
         missing_col = (
             code in ("PGRST204", "42703")
             or "PGRST204" in err
@@ -262,23 +276,23 @@ def _persist_signal_row(row: dict) -> None:
             stripped = _strip_missing_optional_columns(row, err)
             if stripped is not None:
                 if _signal_already_exists(stripped):
-                    return
+                    return False
                 try:
                     supabase.table("crt_signals").insert(stripped).execute()
-                    return
+                    return True
                 except Exception as e2:
                     if getattr(e2, "code", None) == "23505" or "duplicate key" in str(e2).lower():
                         logger.info(
                             f"⏭️  Skip duplicate (unique index) {row.get('symbol')}"
                         )
-                        return
+                        return False
                     err2 = str(e2)
                     stripped2 = _strip_missing_optional_columns(stripped, err2)
                     if stripped2 is not None and stripped2 != stripped:
                         if _signal_already_exists(stripped2):
-                            return
+                            return False
                         supabase.table("crt_signals").insert(stripped2).execute()
-                        return
+                        return True
                     raise
         raise
 
@@ -381,7 +395,11 @@ def scan_ticker(
     persist: bool,
     fetch_mcap: bool = False,
 ) -> tuple[list[dict], str, int]:
-    source = fetch_cisd_frames(ticker)
+    try:
+        source = fetch_cisd_frames(ticker)
+    except MarketDataUnavailable as error:
+        logger.warning(f"Data unavailable {ticker}: {error}")
+        return [], "no_data", 0
     signals = detect_signals(source)
     for signal in signals:
         signal["ticker"] = ticker
@@ -398,16 +416,17 @@ def scan_ticker(
         if persist and supabase is not None:
             row = signal_to_crt_row(signal, ticker=ticker)
             try:
-                _persist_signal_row(row)
+                signal["persisted"] = _persist_signal_row(row)
                 logger.info(
-                    f"💾 Persisted {signal['direction']} signal for {ticker} "
+                    f"💾 {'Persisted' if signal['persisted'] else 'Already tracked'} {signal['direction']} signal for {ticker} "
                     f"({signal['timeframe']})"
                     + (f" mcap={market_cap}" if market_cap else " mcap=null")
                 )
             except Exception as e:
                 logger.error(f"Errore persist {ticker} ({signal['timeframe']}): {e}")
+                raise
 
-    return signals, "signal", len(signals)
+    return signals, "signal" if signals else "no_pattern", len(signals)
 
 
 def main():
@@ -416,9 +435,9 @@ def main():
     parser.add_argument(
         "--index",
         type=str,
-        default="watchlist",
+        default="us",
         choices=["watchlist", "sp500", "nasdaq", "russell", "us", "all"],
-        help="Universe: watchlist = 36 IC-CISD assets (default)",
+        help="Default: S&P 500 + Nasdaq-100, deduplicated; watchlist keeps the original 36 assets",
     )
     parser.add_argument(
         "--dry-run",
@@ -442,6 +461,7 @@ def main():
         default=8,
         help="Thread pool size per download/analisi",
     )
+    parser.add_argument("--report", type=str, help="Write a local JSON coverage report")
     args = parser.parse_args()
     persist = not args.dry_run
     if persist:
@@ -463,6 +483,11 @@ def main():
     elif args.index == "watchlist":
         tickers = list(TARGET_WATCHLIST)
         logger.info(f"📡 Watchlist IC-CISD: {len(tickers)} ticker")
+    elif args.index in ("sp500", "nasdaq", "us"):
+        indexes = ("sp500", "nasdaq") if args.index == "us" else (args.index,)
+        membership = {index: load_index(index) for index in indexes}
+        tickers = sorted({symbol for members in membership.values() for symbol in members})
+        logger.info(f"📡 Index universe: {len(tickers)} unique tickers; " + ", ".join(f"{index}={len(members)}" for index, members in membership.items()))
     else:
         all_tickers: list[str] = []
         index_counts: dict[str, int] = {}
@@ -508,13 +533,17 @@ def main():
         return
 
     signals_found = 0
+    persisted_found = 0
+    scan_rows = []
+    error_rows = []
+    missing_data = []
     errors = 0
     funnel_counts: dict[str, int] = {
         "no_data": 0,
         "no_pattern": 0,
         "signal": 0,
     }
-    fetch_mcap = persist and args.index != "watchlist" and not args.symbol
+    fetch_mcap = persist and args.index in ("russell", "all") and not args.symbol
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = {
@@ -531,10 +560,15 @@ def main():
             try:
                 signals, stage, count = future.result()
                 funnel_counts[stage] = funnel_counts.get(stage, 0) + 1
+                if stage == "no_data":
+                    missing_data.append(ticker)
                 if signals:
                     signals_found += count
+                    persisted_found += sum(bool(s.get("persisted")) for s in signals)
+                    scan_rows.extend(signals)
             except Exception as e:
                 errors += 1
+                error_rows.append({"symbol": ticker, "error": str(e)[:300]})
                 logger.error(f"Errore {ticker}: {e}")
 
     logger.info(
@@ -544,9 +578,26 @@ def main():
         f"signals={funnel_counts['signal']} | "
         f"total_rows={signals_found}"
     )
-    logger.info(f"✅ Completato. Segnali trovati: {signals_found}")
+    covered = len(tickers) - errors - len(missing_data)
+    logger.info(f"Scan finished. Candidates={signals_found}, new rows={persisted_found}, covered={covered}/{len(tickers)}")
+    if missing_data:
+        logger.warning(f"Partial market data coverage: {covered}/{len(tickers)}; unavailable: {', '.join(sorted(missing_data))}")
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print(f"::warning title=Partial market data coverage::{covered}/{len(tickers)} symbols evaluated. Unavailable: {', '.join(sorted(missing_data))}")
+    if args.report:
+        from pathlib import Path
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report = {"strategy": STRATEGY, "generated_at": pd.Timestamp.now(tz="UTC").isoformat(), "universe": args.index,
+                  "requested": len(tickers), "covered": covered, "complete": not errors and not missing_data,
+                  "persist": persist, "new_rows": persisted_found, "candidates": signals_found,
+                  "new_rows_basis": "acknowledged inserts; committed inserts with lost responses may be recovered as existing",
+                  "errors": error_rows, "missing_data": sorted(missing_data), "signals": scan_rows}
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     if errors:
         raise RuntimeError(f"Incomplete scan: {errors} ticker errors")
+    if not covered:
+        raise RuntimeError("No symbols could be evaluated: market data unavailable")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ _YF_RETRIES = 3
 _YF_BACKOFF_SEC = 1.5
 
 
+class MarketDataUnavailable(ValueError):
+    """The provider supplied no usable daily/hourly history for this symbol."""
+
+
 def _flatten_yf_columns(df: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(df.columns, pd.MultiIndex):
         return df
@@ -235,9 +239,11 @@ def fetch_cisd_frames(ticker: str, now: pd.Timestamp | None = None) -> dict[str,
     daily = clean_df(_history_with_retry(stock, period="10y", interval="1d", auto_adjust=False))
     hourly = clean_df(_history_with_retry(stock, period="730d", interval="1h", auto_adjust=False))
     if daily is None or hourly is None or daily.empty or hourly.empty:
-        raise ValueError(f"Incomplete market data for {ticker}")
+        raise MarketDataUnavailable(f"Incomplete market data for {ticker}")
     daily = drop_unclosed(daily.dropna(subset=["Open", "High", "Low", "Close"]), "1d", now=now)
     hourly = drop_unclosed(regular_session_only(hourly.dropna(subset=["Open", "High", "Low", "Close"])), "1h", now=now)
+    if daily.empty or hourly.empty:
+        raise MarketDataUnavailable(f"No closed regular-session history for {ticker}")
     return {
         "4H": resample_to_4h(hourly, now=now),
         "1W": resample_to_weekly(daily, now=now),

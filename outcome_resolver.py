@@ -18,7 +18,7 @@ import yfinance as yf
 from dotenv import load_dotenv
 from supabase import Client, create_client
 
-from market_data import clean_df, drop_unclosed, regular_session_only, fetch_cisd_frames
+from market_data import MarketDataUnavailable, clean_df, drop_unclosed, regular_session_only, fetch_cisd_frames
 from strategy.cisd_confluence import STRATEGY, close_times, confirmed_state
 from cisd_execution import resolve_execution
 
@@ -179,23 +179,31 @@ def _close_payload(result: str, exit_reason: str, ts: pd.Timestamp) -> dict[str,
     }
 
 
-def load_open_signals(supabase: Client, limit: int = 500) -> list[dict[str, Any]]:
-    resp = (
-        supabase.table("crt_signals")
-        .select(
-            "id, symbol, timeframe, type, entry_price, price, stop_loss, "
-            "take_profit, created_at, pattern_at, result, pattern_levels, status"
+def load_open_signals(supabase: Client, limit: int | None = None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while limit is None or offset < limit:
+        size = min(500, limit - offset) if limit is not None else 500
+        if size <= 0:
+            break
+        resp = (
+            supabase.table("crt_signals")
+            .select("id, symbol, timeframe, type, entry_price, price, stop_loss, "
+                    "take_profit, created_at, pattern_at, result, pattern_levels, status")
+            .in_("type", ["bullish_ic_cisd", "bearish_ic_cisd"])
+            .eq("timeframe", "4H")
+            .eq("pattern_levels->>strategy", STRATEGY)
+            .eq("is_active", True)
+            .order("id", desc=False)
+            .range(offset, offset + size - 1)
+            .execute()
         )
-        .in_("type", ["bullish_ic_cisd", "bearish_ic_cisd"])
-        .eq("timeframe", "4H")
-        .eq("pattern_levels->>strategy", STRATEGY)
-        .eq("is_active", True)
-        .order("created_at", desc=False)
-        .limit(limit)
-        .execute()
-    )
-    rows = resp.data or []
-    return [r for r in rows if _is_open(r.get("result"))]
+        page = resp.data or []
+        rows.extend(r for r in page if _is_open(r.get("result")))
+        if len(page) < size:
+            break
+        offset += size
+    return rows
 
 
 def _is_open(result: str | None) -> bool:
@@ -229,7 +237,11 @@ def resolve_all(supabase: Client, dry_run: bool = False) -> tuple[int, int]:
                 logger.warning(f"  #{sig['id']} {symbol} {tf}: no OHLC data")
                 continue
 
-            frames = fetch_cisd_frames(symbol)
+            try:
+                frames = fetch_cisd_frames(symbol)
+            except MarketDataUnavailable as error:
+                logger.warning(f"  #{sig['id']} {symbol} {tf}: execution context unavailable: {error}")
+                continue
             h4 = frames["4H"]
             pattern_at = pd.Timestamp(sig["pattern_at"])
             pattern_at = pattern_at.tz_localize("UTC") if pattern_at.tzinfo is None else pattern_at.tz_convert("UTC")
