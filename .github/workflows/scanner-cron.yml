@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: "40 17,18 * * 1-5"
     - cron: "10 20,21 * * 1-5"
+    # Retry the previous session's paper outcomes before the US open.
+    - cron: "27 12 * * 1-5"
   push:
     branches: [main]
   workflow_dispatch:
@@ -17,6 +19,7 @@ concurrency:
 
 jobs:
   scan:
+    if: github.event.schedule != '27 12 * * 1-5'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -28,12 +31,26 @@ jobs:
         run: pip install -r requirements.txt
       - name: Verify CISD and execution rules
         run: python -m pytest tests/test_cisd_confluence.py tests/test_cisd_execution.py tests/test_market_data_session.py tests/test_us_index_universe.py tests/test_scanner_persist.py -q
-      - name: Scan closed 4H bars and update separate paper outcomes
+      - name: Scan closed 4H bars
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY }}
-        run: |
-          scan_status=0
-          python scanner.py --index us --workers 4 --report .local-backups/us-scan.json || scan_status=$?
-          python outcome_resolver.py
-          exit "$scan_status"
+        run: python scanner.py --index us --workers 4 --report .local-backups/us-scan.json
+
+  paper:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m pytest tests/test_cisd_execution.py tests/test_scanner_persist.py -q
+      - name: Resolve observed paper orders
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY }}
+        run: python outcome_resolver.py

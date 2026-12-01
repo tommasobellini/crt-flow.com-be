@@ -114,4 +114,27 @@ def test_outcome_resolver_leaves_positions_unchanged_when_context_is_unavailable
     monkeypatch.setattr(outcome_resolver,'fetch_bars',lambda *args: pd.DataFrame({'Close':[100.]}))
     def missing(symbol): raise MarketDataUnavailable('Temporary provider outage')
     monkeypatch.setattr(outcome_resolver,'fetch_cisd_frames',missing)
-    assert outcome_resolver.resolve_all(object()) == (1,0)
+    with pytest.raises(RuntimeError, match="incomplete for 1/1"):
+        outcome_resolver.resolve_all(object())
+
+
+def test_one_missing_feed_does_not_block_another_filled_order(monkeypatch):
+    import pandas as pd
+    import outcome_resolver as resolver
+    from unittest.mock import MagicMock
+
+    levels = {"observed_at": "2026-11-03T18:40:00Z", "entry_filled_at": "2026-11-03T18:45:00Z",
+              "execution_checked_at": "2026-11-03T18:45:00Z"}
+    good = {"id": 2, "symbol": "B", "type": "bullish_ic_cisd", "pattern_levels": levels,
+            "entry_price": 100, "stop_loss": 95, "take_profit": 110}
+    monkeypatch.setattr(resolver, "load_open_signals", lambda _: [dict(good, id=1, symbol="A"), good])
+    bar = pd.DataFrame([{"Open": 100, "High": 112, "Low": 99}],
+                       index=pd.DatetimeIndex(["2026-11-03T18:50:00Z"]))
+    monkeypatch.setattr(resolver, "fetch_bars", lambda symbol, _: bar if symbol == "B" else None)
+    db = MagicMock()
+    with pytest.raises(RuntimeError, match="incomplete for 1/2"):
+        resolver.resolve_all(db)
+    update = db.table.return_value.update
+    assert update.call_count == 1
+    assert update.call_args.args[0]["result"] == "WIN"
+    update.return_value.eq.assert_called_once_with("id", 2)

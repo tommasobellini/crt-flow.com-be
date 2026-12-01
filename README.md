@@ -14,11 +14,11 @@ The only scheduled strategy is `cisd_4h_1w_v1`. The default scanner universe is 
 
 ## Data and operations
 
-Yahoo split-adjusted OHLC without dividend adjustment, regular US session, New York timezone/DST. 4H bars are 09:30–13:30 and 13:30–16:00 ET. Weekly/monthly bars are aggregated from the same daily series and excluded until their nominal close. Holiday/half-day bars are handled conservatively at nominal session closes; this may delay confirmation.
+Yahoo split-adjusted OHLC without dividend adjustment, regular US session, New York timezone/DST. On full sessions the 4H bars span 09:30–13:30 and 13:30–16:00 ET. The XNYS calendar determines early closes and the last session of each week and month. New setups retain their original CISD candles and a flag when the trigger itself touched the planned target.
 
 `python scanner.py --dry-run` performs no database writes. `python scanner.py` persists versioned setups in `crt_signals`. `python outcome_resolver.py` updates only the current strategy. `--dry-run` is also supported by the resolver.
 
-The GitHub workflow runs after the two 4H closes, including both UTC DST candidates, and on production pushes. It validates the strategy/execution/session tests before persistence. All retired scanners and DCA/squeeze schedules have been removed.
+The GitHub workflow schedules scans after the two 4H closes, including both UTC DST candidates, and on production pushes. The paper resolver has a separate job and a weekday recovery run at 12:27 UTC. A missing regular-session 5-minute bar pauses that signal at the last verified bar. The resolver can still update the other signals and reports an incomplete run until the history becomes available.
 
 Run validation: `python -m pytest tests/test_cisd_confluence.py tests/test_cisd_execution.py tests/test_market_data_session.py -q`.
 

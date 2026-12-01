@@ -79,10 +79,10 @@ def test_half_day_session_single_bar():
     df = _hourly_session("2025-11-28", close="13:00")
     out = resample_to_4h(df, now=FAR_FUTURE)
     assert _starts_ny(out) == ["2025-11-28 09:30"]
-    # half day: 13:00 < nominal 13:30, still forming at 13:10 ET...
+    assert resample_to_4h(df, now=pd.Timestamp("2025-11-28 12:59", tz=NY)).empty
     at_1310 = pd.Timestamp("2025-11-28 13:10", tz=NY)
-    assert resample_to_4h(df, now=at_1310).empty
-    # ...closed once the NY day is over
+    assert len(resample_to_4h(df, now=at_1310)) == 1
+    assert len(drop_unclosed(df, "1h", now=at_1310)) == 4
     next_day = pd.Timestamp("2025-11-29 00:05", tz=NY)
     assert len(resample_to_4h(df, now=next_day)) == 1
 
@@ -169,3 +169,15 @@ def test_month_ending_on_weekend_closes_friday():
     df = _daily("2025-05-01", 22)  # through Fri 2025-05-30
     fri = pd.Timestamp("2025-05-30 16:01", tz=NY)
     assert len(resample_to_monthly(df[df.index <= fri], now=fri)) == 1
+
+
+def test_good_friday_week_closes_on_thursday():
+    df = _daily("2025-04-14", 4)
+    assert resample_to_weekly(df, now=pd.Timestamp("2025-04-17 15:59", tz=NY)).empty
+    assert len(resample_to_weekly(df, now=pd.Timestamp("2025-04-17 16:00", tz=NY))) == 1
+
+
+def test_review_deadline_skips_thanksgiving_and_weekend():
+    from us_sessions import next_paper_review_due
+    assert next_paper_review_due("2026-11-25T21:00Z") == "2026-11-27T19:00:00+00:00"
+    assert next_paper_review_due("2026-11-27T18:00Z") == "2026-11-30T19:30:00+00:00"

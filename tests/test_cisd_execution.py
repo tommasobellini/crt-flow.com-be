@@ -59,6 +59,28 @@ def test_expiry_cannot_be_filled_later():
     assert out["exit_reason"] == "LIMIT_EXPIRED"
 
 
-def test_missing_execution_history_fails():
-    with pytest.raises(ValueError, match="history"):
-        resolve_execution(signal(), bars([(101, 104, 99)], "2026-11-04 18:45Z"))
+def test_missing_history_blocks_fills_and_keeps_cursor_recoverable():
+    out = resolve_execution(signal(), bars([(101, 104, 99)], "2026-11-04 18:45Z"))
+    assert out["status"] == "pending"
+    assert out["pattern_levels"]["execution_missing_at"] == "2026-11-03T18:45:00+00:00"
+    assert "entry_filled_at" not in out["pattern_levels"]
+
+
+def test_gap_recovery_after_fill_processes_missing_stop_before_later_target():
+    data = bars([(101, 104, 99), (98, 99, 94), (106, 112, 103)], "2026-11-03 18:45Z")
+    partial = resolve_execution(signal(), data.drop(data.index[1]))
+    assert partial["status"] == "active"
+    assert partial["pattern_levels"]["execution_checked_at"] == data.index[0].isoformat()
+    assert partial["pattern_levels"]["execution_missing_at"] == data.index[1].isoformat()
+    final = resolve_execution(signal() | partial, data)
+    assert final["result"] == "LOSS"
+    assert "execution_missing_at" not in final["pattern_levels"]
+
+
+def test_holiday_weekend_is_not_a_gap_and_expiry_uses_actual_close():
+    saved = signal()
+    saved["pattern_levels"]["observed_at"] = "2026-11-25T21:00:00Z"
+    data = bars([(105, 106, 104)] * 42, "2026-11-27 14:30Z")
+    out = resolve_execution(saved, data, expires_at="2026-11-27 18:00Z", as_of="2026-11-29 12:00Z")
+    assert out["exit_reason"] == "LIMIT_EXPIRED"
+    assert out["closed_at"] == "2026-11-27T18:00:00+00:00"

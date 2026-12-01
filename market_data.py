@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import time
 
-import numpy as np
 import pandas as pd
 import yfinance as yf
+from us_sessions import session_closes
 
 from strategy.config import (
     MIN_BARS_15M,
@@ -126,7 +126,7 @@ def regular_session_only(df: pd.DataFrame) -> pd.DataFrame:
         return df
     ny = _index_to_ny(df.index)
     tod = ny - ny.normalize()
-    mask = (tod >= SESSION_OPEN) & (tod < SESSION_CLOSE)
+    mask = (tod >= SESSION_OPEN) & (ny < session_closes(ny))
     return df.loc[mask]
 
 
@@ -160,8 +160,7 @@ def resample_to_4h(
         starts < days + SESSION_MID, days + SESSION_CLOSE
     )
     now_ny = _now_ny(now)
-    # Closed if nominal end passed, or the session day is over (half days).
-    closed = (nominal_end <= now_ny) | (days < now_ny.normalize())
+    closed = (nominal_end <= now_ny) | (session_closes(days) <= now_ny)
     if drop_forming:
         out = out.loc[closed]
     out.index = _naive_utc(pd.DatetimeIndex(out.index))
@@ -194,17 +193,13 @@ def drop_unclosed(
     if iv not in ("1d", "1D", "1W", "1M") and iv.lower() in _INTRADAY_DURATION:
         ny = _index_to_ny(df.index)
         end = ny + _INTRADAY_DURATION[iv.lower()]
-        close_cap = ny.normalize() + SESSION_CLOSE
+        close_cap = session_closes(ny).tz_convert(NY_TZ)
         end = end.where(end <= close_cap, close_cap)
     else:
         d = _ny_dates(df.index)
-        if iv.upper() == "1M":
-            # month end on a weekend -> last Friday
-            shift = pd.to_timedelta(np.maximum(np.asarray(d.weekday) - 4, 0), unit="D")
-            d = d - shift
-        elif iv.upper() not in ("1D", "1W"):
+        if iv.upper() not in ("1D", "1W", "1M"):
             raise ValueError(f"unsupported interval {interval}")
-        end = d + SESSION_CLOSE
+        end = session_closes(d)
     return df.loc[end <= now_ny]
 
 

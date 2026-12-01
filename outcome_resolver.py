@@ -217,58 +217,54 @@ def resolve_all(supabase: Client, dry_run: bool = False) -> tuple[int, int]:
         return 0, 0
 
     logger.info(f"Checking {len(signals)} open signal(s)...")
-    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    checked = closed = 0
+    incomplete = set()
+    as_of = pd.Timestamp.now(tz="UTC")
     for sig in signals:
-        by_symbol.setdefault(sig["symbol"], []).append(sig)
-
-    closed = 0
-    checked = 0
-    bar_cache: dict[tuple[str, str], pd.DataFrame | None] = {}
-
-    for symbol, sym_signals in by_symbol.items():
-        for sig in sym_signals:
-            checked += 1
-            tf = sig.get("timeframe") or "1H"
-            cache_key = (symbol, tf.upper())
-            if cache_key not in bar_cache:
-                bar_cache[cache_key] = fetch_bars(symbol, "5M")
-            df = bar_cache[cache_key]
+        symbol = sig["symbol"]
+        try:
+            df = fetch_bars(symbol, "5M")
             if df is None or df.empty:
-                logger.warning(f"  #{sig['id']} {symbol} {tf}: no OHLC data")
-                continue
-
-            try:
+                raise MarketDataUnavailable("No execution bars")
+            levels = sig.get("pattern_levels") or {}
+            expires = None
+            if not levels.get("entry_filled_at"):
                 frames = fetch_cisd_frames(symbol)
-            except MarketDataUnavailable as error:
-                logger.warning(f"  #{sig['id']} {symbol} {tf}: execution context unavailable: {error}")
-                continue
-            h4 = frames["4H"]
-            pattern_at = pd.Timestamp(sig["pattern_at"])
-            pattern_at = pattern_at.tz_localize("UTC") if pattern_at.tzinfo is None else pattern_at.tz_convert("UTC")
-            starts = pd.DatetimeIndex(h4.index)
-            starts = starts.tz_localize("UTC") if starts.tz is None else starts.tz_convert("UTC")
-            after = h4.loc[starts > pattern_at]
-            expires = close_times(after, "4H")[2] if len(after) >= 3 else None
-            observed = pd.Timestamp(sig["pattern_levels"]["observed_at"])
-            direction = "BULLISH" if sig["type"] == "bullish_ic_cisd" else "BEARISH"
-            # Preserve fills before a later weekly reversal, cancel only pending limits.
-            for at in close_times(frames["1W"], "1W"):
-                if at < observed:
-                    continue
-                state = confirmed_state(frames["1W"], "1W", at)
-                if state is None or state.direction != direction:
-                    expires = min(expires, at) if expires is not None else at
-                    break
-            update = resolve_execution(sig, df, expires_at=expires)
+                h4 = frames["4H"]
+                after = h4.loc[pd.to_datetime(h4.index, utc=True) > pd.Timestamp(sig["pattern_at"])]
+                expires = close_times(after, "4H")[2] if len(after) >= 3 else None
+                observed = pd.Timestamp(levels["observed_at"])
+                direction = "BULLISH" if sig["type"] == "bullish_ic_cisd" else "BEARISH"
+                for at in close_times(frames["1W"], "1W"):
+                    if observed <= at <= as_of:
+                        state = confirmed_state(frames["1W"], "1W", at)
+                        if state is None or state.direction != direction:
+                            expires = min(expires, at) if expires is not None else at
+                            break
+            update = resolve_execution(sig, df, expires_at=expires, as_of=as_of)
+            checked += 1
             if not update:
                 continue
-
-            logger.info(f"  #{sig['id']} {symbol} {tf}: {update.get('result', update.get('status'))}")
-            if not dry_run:
-                supabase.table("crt_signals").update(update).eq("id", sig["id"]).execute()
+            missing = update["pattern_levels"].get("execution_missing_at")
+            if missing:
+                logger.warning("  #%s %s: missing 5m bar at %s", sig["id"], symbol, missing)
+                incomplete.add(sig["id"])
+            logger.info("  #%s %s: %s", sig["id"], symbol, update.get("result", update["status"]))
+            if not dry_run and (update["pattern_levels"] != levels or update["status"] != sig.get("status")):
+                # A concurrent retry may already have advanced or closed this order.
+                query = supabase.table("crt_signals").update(update).eq("id", sig["id"]).eq("is_active", True)
+                cursor = levels.get("execution_checked_at")
+                key = "pattern_levels->>execution_checked_at"
+                response = (query.eq(key, cursor) if cursor else query.is_(key, "null")).execute()
+                if not response.data:
+                    continue
             if update.get("result"):
                 closed += 1
-
+        except Exception as error:
+            logger.error("  #%s %s: %s", sig["id"], symbol, type(error).__name__)
+            incomplete.add(sig["id"])
+    if incomplete:
+        raise RuntimeError(f"Paper execution incomplete for {len(incomplete)}/{len(signals)} signals")
     return checked, closed
 
 

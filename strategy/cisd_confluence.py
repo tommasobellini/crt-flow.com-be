@@ -6,6 +6,7 @@ import math
 import pandas as pd
 
 from market_data import NY_TZ, _index_to_ny, _ny_dates
+from us_sessions import next_paper_review_due, session_closes
 from strategy.config import SL_BUFFER_PCT, SL_BUFFER_TICKS, RR_RATIO
 
 STRATEGY = "cisd_4h_1w_v1"
@@ -19,11 +20,10 @@ def close_times(frame: pd.DataFrame, timeframe: str) -> pd.DatetimeIndex:
         ends = (days + pd.Timedelta(hours=13, minutes=30)).where(
             starts.hour < 13, days + pd.Timedelta(hours=16)
         )
+        closes = session_closes(days).tz_convert(NY_TZ)
+        ends = ends.where(ends <= closes, closes)
     else:
-        days = _ny_dates(frame.index)
-        if timeframe == "1M":
-            days = days - pd.to_timedelta([max(d.weekday() - 4, 0) for d in days], unit="D")
-        ends = days + pd.Timedelta(hours=16)
+        ends = session_closes(_ny_dates(frame.index))
     return ends.tz_convert("UTC")
 
 
@@ -35,6 +35,23 @@ class Cisd:
     at: str
     confirmed_at: str
     position: int
+
+
+def _trigger_evidence(frame: pd.DataFrame, event: Cisd) -> list[dict]:
+    # Include the opposite run that set the level and the entire recovery.
+    before = frame.iloc[:event.position]
+    opposite = (before.Close < before.Open if event.direction == "BULLISH"
+                else before.Close > before.Open).to_numpy().nonzero()[0]
+    start = int(opposite[-1])
+    for previous in reversed(opposite[:-1]):
+        if previous != start - 1:
+            break
+        start = int(previous)
+    return [
+        {"at": pd.to_datetime(at, utc=True).isoformat(), **{name.lower(): float(row[name])
+         for name in ("Open", "High", "Low", "Close")}}
+        for at, row in frame.iloc[start:event.position + 1].iterrows()
+    ]
 
 
 def cisd_events(frame: pd.DataFrame, timeframe: str) -> list[Cisd]:
@@ -116,6 +133,12 @@ def detect_signals(frames: dict[str, pd.DataFrame], *, now: pd.Timestamp | None 
         if invalid.any():
             continue
         levels = {
+            "paper_review_due_at": next_paper_review_due(now),
+            "trigger_candles_4h": _trigger_evidence(h4, event),
+            "weekly_candles": _trigger_evidence(frames["1W"], week),
+            "monthly_candles": _trigger_evidence(frames["1M"], month) if month else [],
+            "target_touched_on_trigger": bool(h4.High.iloc[event.position] >= target if long
+                                              else h4.Low.iloc[event.position] <= target),
             "strategy": STRATEGY, "setup": "CISD_CONFLUENCE", "price_basis": PRICE_BASIS,
             "htf_context": "4H + 1W" + (" + 1M" if monthly_aligned else ""),
             "htf_timeframe": "1W", "cisd_level": entry, "protected_level": event.protected,

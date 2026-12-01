@@ -90,6 +90,16 @@ def test_bearish_symmetry():
     assert signal["take_profit"] < signal["entry_price"] < signal["stop_loss"]
 
 
+def test_store_original_trigger_and_flag_consumed_target_without_rejecting_signal():
+    frames = source()
+    frames["4H"].iloc[-1, frames["4H"].columns.get_loc("High")] = 25
+    (signal,) = detect_signals(frames, now=NOW)
+    levels = signal_to_crt_row(signal, "TEST")["pattern_levels"]
+    assert levels["target_touched_on_trigger"] is True
+    assert [row["open"] for row in levels["trigger_candles_4h"]] == [12, 10, 11]
+    assert levels["trigger_candles_4h"][-1]["high"] == 25
+
+
 def test_causal_prefix_is_unchanged_by_future_context():
     frames = source()
     expected = detect_signals(frames, now=NOW)
